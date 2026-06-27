@@ -1,0 +1,433 @@
+#1. Install required libraries
+
+!pip install -q --upgrade pypdf gradio google-generativeai
+!pip install --upgrade gradio
+
+import os
+import re
+import sys
+import gradio as gr
+import pypdf
+import google.generativeai as genai
+
+# 1. PDF TEXT EXTRACTION UTILITIES
+# =====================================================================
+def extract_text_from_pdf(file_obj):
+    """
+    Extracts plain text from the uploaded PDF file.
+    Includes error handling for missing libraries or corrupted files.
+    """
+    if file_obj is None:
+        return "", "⚠️ No file uploaded yet."
+        
+    if pypdf is None:
+        return "", "❌ PDF extraction library (pypdf) is missing! Run `!pip install pypdf` in Colab and restart."
+        
+    try:
+        # pypdf.PdfReader accepts file paths or file-like objects
+        reader = pypdf.PdfReader(file_obj.name)
+        text_content = []
+        
+        for i, page in enumerate(reader.pages):
+            page_text = page.extract_text()
+            if page_text:
+                text_content.append(page_text)
+                
+        full_text = "\n\n".join(text_content)
+        char_count = len(full_text)
+        page_count = len(reader.pages)
+        
+        if char_count == 0:
+            return "", "❌ Could not extract text. The PDF might be scanned/image-only."
+            
+        # Format a success message displaying file details
+        filename = os.path.basename(file_obj.name)
+        success_msg = (
+            f"🎯 **Syllabus Processed Successfully!**\n"
+            f"• **Filename:** `{filename}`\n"
+            f"• **Total Pages:** `{page_count}`\n"
+            f"• **Text length:** `{char_count:,}` characters"
+        )
+        return full_text, success_msg
+        
+    except Exception as e:
+        return "", f"❌ **Error parsing PDF:** {str(e)}"
+# =====================================================================
+# 2. LOCAL SEARCH QA FALLBACK ENGINE
+# =====================================================================
+def clean_text(text):
+    """Normalize whitespace for cleaner indexing and display."""
+    return re.sub(r'\s+', ' ', text).strip()
+def get_local_response(question, pdf_text):
+    """
+    Performs a lightweight keyword similarity search on the syllabus.
+    Splits text into paragraphs and ranks them based on word intersection.
+    Allows the bot to function offline or without a Gemini API Key.
+    """
+    # Split the document into paragraphs of meaningful length
+    paragraphs = [clean_text(p) for p in pdf_text.split('\n\n') if len(p.strip()) > 30]
+    if not paragraphs:
+        # Split by single newlines if double newlines don't exist
+        paragraphs = [clean_text(p) for p in pdf_text.split('\n') if len(p.strip()) > 30]
+        
+    if not paragraphs:
+        return "⚠️ The syllabus appears to be empty or unreadable."
+    # Tokenize query and remove common English stop words
+    stop_words = {
+        'what', 'is', 'the', 'of', 'in', 'and', 'to', 'a', 'for', 'on', 'with', 
+        'at', 'by', 'an', 'this', 'about', 'how', 'when', 'where', 'are', 'do', 
+        'does', 'did', 'who', 'will', 'can', 'should', 'you', 'i', 'me', 'my'
+    }
+    
+    q_words = set(re.findall(r'\w+', question.lower())) - stop_words
+    
+    if not q_words:
+        return (
+            "🔍 **No specific keywords detected.**\n\n"
+            "Please ask a direct question using key terms (e.g., 'grading', 'exams', 'late policy')."
+        )
+        
+    best_score = -1
+    best_match = None
+    
+    # Simple Jaccard similarity score heuristic
+    for p in paragraphs:
+        p_words = set(re.findall(r'\w+', p.lower()))
+        intersection = q_words.intersection(p_words)
+        score = len(intersection)
+        
+        if score > best_score:
+            best_score = score
+            best_match = p
+            
+    if best_score > 0:
+        # Wrap matching paragraph in formatting
+        return (
+            f"📖 **Relevant Section Found in Syllabus (Local Search Match):**\n\n"
+            f"{best_match}\n\n"
+            f"*(Tip: Enter a Gemini API Key in the settings panel to get intelligent synthesized answers!)*"
+        )
+    else:
+        return (
+            "🔍 **No direct matching sections found in the syllabus.**\n\n"
+            "Try rephrasing your question or check the document status. "
+            "Alternatively, add a Gemini API Key in the settings panel for advanced answering."
+        )
+# =====================================================================
+# 3. GEMINI API QA ENGINE
+# =====================================================================
+def get_gemini_response(question, pdf_text, api_key):
+    """
+    Connects to Google's Gemini API (gemini-2.5-flash) to answer
+    student questions using the syllabus as context.
+    """
+    if genai is None:
+        return "❌ `google-generativeai` package is not installed. Using local search instead."
+        
+    try:
+        # Configure client with user-provided API key
+        genai.configure(api_key=api_key.strip())
+        model = genai.GenerativeModel("gemini-2.5-flash")
+        
+        # Design a strict prompt to restrict answers to the syllabus contents
+        prompt = f"""
+You are a helpful and polite Course FAQ Assistant. You are answering a student's question about a course based ONLY on the provided syllabus text.
+Course Syllabus Text:
+\"\"\"
+{pdf_text}
+\"\"\"
+Student's Question: "{question}"
+Instructions:
+1. Provide a clear, natural, and helpful answer to the student's question based strictly on the syllabus text.
+2. If the answer cannot be found or inferred from the syllabus, reply exactly with:
+   "I'm sorry, but that information is not in the syllabus. Please contact the course instructor or teaching assistants for help."
+3. Format the response beautifully using Markdown list items, bolding, or tables where appropriate.
+"""
+        response = model.generate_content(prompt)
+        return response.text
+        
+    except Exception as e:
+        return (
+            f"❌ **Gemini API Error:** {str(e)}\n\n"
+            f"Please check your API key validity, internet connection, and try again."
+        )
+# =====================================================================
+# =====================================================================
+# 4. CHAT STATE & LOADING LOGIC
+# =====================================================================
+def extract_text_from_message(msg):
+    """
+    Recursively extract plain text from standard, multimodal, or nested 
+    chatbot messages to guarantee a clean string response.
+    """
+    if isinstance(msg, str):
+        return msg
+    if isinstance(msg, (list, tuple)):
+        for item in msg:
+            val = extract_text_from_message(item)
+            if val:
+                return val
+    if isinstance(msg, dict):
+        if "text" in msg:
+            return msg["text"]
+        if "content" in msg:
+            return msg["content"]
+    return str(msg)
+def user_submit(message, history):
+    """
+    Phase 1 of Chat Submission:
+    - Instantly clears the text input box.
+    - Appends the user's message and a temporary 'Thinking...' placeholder to the chatbot.
+    - Automatically detects and formats messages depending on the Gradio version.
+    """
+    try:
+        if history is None:
+            history = []
+            
+        if not message.strip():
+            return "", history
+            
+        placeholder = "⏳ Reading syllabus and generating answer..."
+        
+        # Dynamically detect if we are using Gradio 5.x+ (which uses ChatMessage objects or dicts)
+        if hasattr(gr, "ChatMessage"):
+            updated_history = history + [
+                {"role": "user", "content": message},
+                {"role": "assistant", "content": placeholder}
+            ]
+        else:
+            # Legacy tuple/list format for Gradio 3.x and 4.x
+            updated_history = history + [[message, placeholder]]
+            
+        return "", updated_history
+    except Exception as e:
+        import traceback
+        err_msg = f"❌ Exception in user_submit:\n{traceback.format_exc()}"
+        print(err_msg)
+        if hasattr(gr, "ChatMessage"):
+            return "", [{"role": "user", "content": message}, {"role": "assistant", "content": err_msg}]
+        else:
+            return "", [[message, err_msg]]
+def bot_respond(history, pdf_text, api_key):
+    """
+    Phase 2 of Chat Submission (triggered immediately after user_submit):
+    - Retrieves the latest user message.
+    - Resolves the answer (using Gemini or Local Search).
+    - Overwrites the 'Thinking...' placeholder with the actual answer.
+    """
+    try:
+        if not history:
+            return history
+            
+        # Dynamically extract user message based on history structure
+        if hasattr(gr, "ChatMessage"):
+            last_user_item = history[-2]
+            user_message = last_user_item["content"] if isinstance(last_user_item, dict) else last_user_item.content
+        else:
+            user_message = history[-1][0]
+        
+        # Clean user_message container wrappers (lists/tuples) to guarantee a string
+        user_message = extract_text_from_message(user_message)
+        
+        # Check if syllabus has been uploaded
+        if not pdf_text or not pdf_text.strip():
+            err_msg = "⚠️ **Please upload and process a course syllabus PDF first!**"
+            if hasattr(gr, "ChatMessage"):
+                history[-1] = {"role": "assistant", "content": err_msg}
+            else:
+                history[-1][1] = err_msg
+            return history
+            
+        # Process answering depending on whether an API Key is available
+        if api_key and api_key.strip():
+            answer = get_gemini_response(user_message, pdf_text, api_key)
+        else:
+            answer = get_local_response(user_message, pdf_text)
+            
+        # Update the latest chatbot message placeholder with the final response
+        if hasattr(gr, "ChatMessage"):
+            history[-1] = {"role": "assistant", "content": answer}
+        else:
+            history[-1][1] = answer
+            
+        return history
+    except Exception as e:
+        import traceback
+        err_msg = f"❌ Exception in bot_respond:\n{traceback.format_exc()}"
+        print(err_msg)
+        if history:
+            if hasattr(gr, "ChatMessage"):
+                history[-1] = {"role": "assistant", "content": err_msg}
+            else:
+                history[-1][1] = err_msg
+        return history
+# =====================================================================
+# 5. GRADIO INTERFACE LAYOUT & THEME DESIGN
+# =====================================================================
+# Premium UI Theme using Soft styling, customized Indigo branding and Outfit fonts
+theme = gr.themes.Soft(
+    primary_hue="indigo",
+    secondary_hue="slate",
+    neutral_hue="slate",
+    font=[gr.themes.GoogleFont("Outfit"), "sans-serif"],
+).set(
+    button_primary_background_fill="linear-gradient(90deg, *primary_500, *primary_600)",
+    button_primary_background_fill_hover="linear-gradient(90deg, *primary_600, *primary_700)",
+    button_primary_text_color="white",
+    block_radius="16px",
+    block_shadow="0 4px 20px rgba(0, 0, 0, 0.04)"
+)
+# Custom CSS for custom gradients, styling cards, and centering elements
+custom_css = """
+.header-container {
+    text-align: center;
+    margin-bottom: 2rem;
+    padding: 1.5rem;
+    background: linear-gradient(135deg, rgba(99, 102, 241, 0.05) 0%, rgba(168, 85, 247, 0.05) 100%);
+    border-radius: 16px;
+    border: 1px solid rgba(99, 102, 241, 0.1);
+}
+.header-title {
+    background: linear-gradient(90deg, #6366f1, #a855f7);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    font-weight: 800;
+    margin: 0;
+}
+.custom-card {
+    border: 1px solid rgba(226, 232, 240, 0.8);
+    background-color: white;
+}
+.dark .custom-card {
+    border: 1px solid rgba(30, 41, 59, 0.8);
+    background-color: #111827;
+}
+"""
+# Build the layout structure
+with gr.Blocks(theme=theme, css=custom_css, title="SyllabusAI - Course FAQ Bot") as demo:
+    
+    # State variables to persist information across events
+    pdf_text_state = gr.State("")
+    
+    # Gradient Banner Header
+    with gr.Group(elem_classes=["header-container"]):
+        gr.HTML("<h1 class='header-title'>🎓 SyllabusAI</h1>")
+        gr.Markdown(
+            "### Course FAQ Bot & Syllabus Assistant\n"
+            "Upload your course syllabus PDF, then ask questions about grading, schedules, office hours, and policies."
+        )
+    # API Configuration Panel (Collapsible to keep UI neat)
+    with gr.Accordion("🔑 Gemini API Settings (Optional)", open=False):
+        api_key_input = gr.Textbox(
+            label="Gemini API Key",
+            placeholder="AIzaSy...",
+            type="password",
+            info="Enter your Gemini API key for smart answers. If left blank, the bot uses local keyword search."
+        )
+        gr.Markdown(
+            "💡 *Don't have an API key? You can get one from Google AI Studio. "
+            "Without it, the bot still works by matching paragraphs from the PDF locally!*"
+        )
+    # Main Body divided into two columns
+    with gr.Row():
+        
+        # Left Side Column: Syllabus Controls & Info
+        with gr.Column(scale=1, elem_classes=["custom-card"]):
+            gr.Markdown("### 📄 Syllabus Document")
+            
+            pdf_input = gr.File(
+                label="Upload Syllabus (PDF)", 
+                file_types=[".pdf"],
+                interactive=True
+            )
+            
+            process_btn = gr.Button("🔄 Process Document", variant="primary")
+            
+            status_box = gr.Markdown(
+                "Please upload a PDF syllabus and click 'Process Document' to get started.",
+                label="Processing Status"
+            )
+            
+            # Interactive Quick-Start Questions (only works after PDF is processed)
+            with gr.Accordion("💡 Sample Questions", open=True):
+                sample_qs = [
+                    "How is the course graded?",
+                    "What is the policy for late assignments?",
+                    "When are office hours?",
+                    "What are the course objectives?"
+                ]
+                
+                # Render list of sample question buttons
+                sample_buttons = []
+                for question in sample_qs:
+                    btn = gr.Button(question, size="sm", variant="secondary")
+                    sample_buttons.append(btn)
+                    
+        # Right Side Column: Main Chat Window
+        with gr.Column(scale=2, elem_classes=["custom-card"]):
+            gr.Markdown("### 💬 Syllabus FAQ Chatbot")
+            
+            # gr.Chatbot will dynamically receive either tuples or messages based on the version
+            # we omit show_copy_button and type parameters to avoid TypeError in older Gradio runtimes
+            chatbot = gr.Chatbot(
+                label="Syllabus Conversation", 
+                height=380
+            )
+            
+            user_input = gr.Textbox(
+                placeholder="Ask something, e.g., 'What is the grading scale?'",
+                label="Your Question"
+            )
+            
+            with gr.Row():
+                send_btn = gr.Button("📤 Send Question", variant="primary")
+                clear_btn = gr.Button("🗑️ Clear Chat", variant="stop")
+    # =====================================================================
+    # 6. EVENT BINDINGS AND WORKFLOWS
+    # =====================================================================
+    
+    # Document Parsing flow
+    process_btn.click(
+        fn=extract_text_from_pdf,
+        inputs=pdf_input,
+        outputs=[pdf_text_state, status_box]
+    )
+    # Chat execution flow:
+    # 1. User submits input (textbox or button)
+    # 2. Immediately call user_submit: clears textbox, adds "Thinking..." message.
+    # 3. Call bot_respond: performs PDF QA and replaces "Thinking..." with the answer.
+    
+    submit_event = user_input.submit(
+        fn=user_submit,
+        inputs=[user_input, chatbot],
+        outputs=[user_input, chatbot],
+        queue=True
+    ).then(
+        fn=bot_respond,
+        inputs=[chatbot, pdf_text_state, api_key_input],
+        outputs=chatbot
+    )
+    
+    send_btn.click(
+        fn=user_submit,
+        inputs=[user_input, chatbot],
+        outputs=[user_input, chatbot],
+        queue=True
+    ).then(
+        fn=bot_respond,
+        inputs=[chatbot, pdf_text_state, api_key_input],
+        outputs=chatbot
+    )
+    # Clear Chat History
+    clear_btn.click(
+        fn=lambda: [], 
+        outputs=chatbot
+    )
+    # Re-bind sample buttons to set user_input value after components are defined
+    # Since lambda captures variable values at runtime, we bind default arguments (q=q)
+    for q, btn in zip(sample_qs, sample_buttons):
+        btn.click(fn=lambda q=q: q, outputs=user_input)
+# Launch the Gradio app (local server / public Colab link)
+if __name__ == "__main__":
+    # share=True creates a public share link, perfect for Google Colab environment
+    demo.launch(share=True)
